@@ -25,7 +25,10 @@ def extract_text(filename: str, content: bytes, api_key: str) -> str:
     if filename.lower().endswith(".txt"):
         for encoding in ("utf-8-sig", "utf-8", "cp949"):
             try:
-                return content.decode(encoding)
+                extracted = content.decode(encoding)
+                if not extracted.strip():
+                    raise UpstageAPIError("파일에서 읽을 수 있는 글자를 찾지 못했습니다.")
+                return extracted
             except UnicodeDecodeError:
                 continue
         raise UpstageAPIError("TXT 파일의 문자 인코딩을 읽을 수 없습니다.")
@@ -59,6 +62,19 @@ def extract_text(filename: str, content: bytes, api_key: str) -> str:
 
 def _paragraphs(answer: str) -> list[str]:
     return [part.strip() for part in re.split(r"\n\s*\n", answer.strip()) if part.strip()]
+
+
+def _paragraph_sources(answer: str) -> list[dict[str, Any]]:
+    """Give the model exact, numbered source paragraphs to quote in proposals."""
+    return [
+        {"paragraph_index": index, "source_exact": paragraph}
+        for index, paragraph in enumerate(_paragraphs(answer))
+    ]
+
+
+def _normalize_anchor(text: str) -> str:
+    """Ignore only whitespace differences when matching a model quote to source."""
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def _edit_schema(*, include_item: bool) -> dict[str, Any]:
@@ -144,20 +160,38 @@ def _validated_suggestions(
             or not isinstance(index, int)
             or isinstance(index, bool)
             or index < 0
-            or index >= len(answer_paragraphs)
             or not isinstance(original, str)
-            or original.strip() != answer_paragraphs[index]
             or not isinstance(revised, str)
             or not revised.strip()
             or not isinstance(reason, str)
             or not reason.strip()
         ):
             raise UpstageAPIError("AI의 문단 제안을 원문에 안전하게 연결하지 못했습니다.")
+
+        matches = [
+            paragraph_index
+            for paragraph_index, paragraph in enumerate(answer_paragraphs)
+            if _normalize_anchor(paragraph) == _normalize_anchor(original)
+        ]
+        if (
+            index < len(answer_paragraphs)
+            and _normalize_anchor(answer_paragraphs[index]) == _normalize_anchor(original)
+        ):
+            resolved_index = index
+        elif len(matches) == 1:
+            # The exact source text is a stronger anchor than a model-generated index.
+            resolved_index = matches[0]
+        elif len(matches) > 1 and index in matches:
+            resolved_index = index
+        else:
+            raise UpstageAPIError(
+                "AI 제안의 원문 문단을 입력한 답변에서 찾지 못했습니다. 답변은 변경되지 않았습니다. 문단별 첨삭을 다시 요청해 주세요."
+            )
         suggestions.append(
             EditSuggestion(
                 key=ItemKey(company=company, job=job, item=target_item),
-                paragraph_index=index,
-                original=original,
+                paragraph_index=resolved_index,
+                original=answer_paragraphs[resolved_index],
                 revised=revised,
                 reason=reason,
             )
@@ -185,11 +219,13 @@ def suggest_edits(
         "job_information": job,
         "question_and_limit": item,
         "current_answer": answer,
+        "source_paragraphs": _paragraph_sources(answer),
         "saved_answer_history": history,
         "instruction": (
             "답변 사실을 새로 만들지 말고, 사용자의 경험을 해당 직무 요구와 연결해 첨삭하세요. "
-            "현재 답변의 문단별로 필요할 때만 제안을 반환하세요. paragraph_index는 0부터 시작하고, "
-            "original은 현재 답변의 해당 문단과 정확히 같아야 합니다. 수정 이유도 한국어로 작성하세요."
+            "source_paragraphs에 있는 문단 단위로 필요할 때만 제안을 반환하세요. paragraph_index는 "
+            "source_paragraphs의 0부터 시작하는 번호여야 합니다. original은 source_exact 값을 "
+            "공백이나 문장부호를 바꾸지 말고 그대로 복사하세요. 수정 이유도 한국어로 작성하세요."
         ),
     }
     messages = [
@@ -303,10 +339,15 @@ def suggest_final_review(
         "company": company,
         "job_information": job,
         "completed_answers": answers,
+        "source_paragraphs": {
+            snapshot.key.item: _paragraph_sources(snapshot.answer)
+            for snapshot in application_answers
+        },
         "instruction": (
             "항목 간 흐름과 전체 구조를 고려해 한국어 최종 코멘트를 작성하세요. "
             "필요한 문단 수정만 제안하고 새 경험이나 사실을 만들지 마세요. "
-            "각 제안은 정확한 item 값과 현재 답변의 문단 index, 원문, 수정문, 직무와 연결된 이유를 포함하세요."
+            "각 제안은 정확한 item 값과 source_paragraphs의 paragraph_index, source_exact를 "
+            "그대로 복사한 원문, 수정문, 직무와 연결된 이유를 포함하세요."
         ),
     }
     messages = [
@@ -335,7 +376,9 @@ def suggest_final_review(
     if not isinstance(raw_suggestions, list):
         raise UpstageAPIError("AI가 올바른 최종 첨삭 제안을 반환하지 않았습니다.")
     if any(
-        not isinstance(raw, dict) or raw.get("item") not in item_by_name
+        not isinstance(raw, dict)
+        or not isinstance(raw.get("item"), str)
+        or raw.get("item") not in item_by_name
         for raw in raw_suggestions
     ):
         raise UpstageAPIError("AI의 최종 제안을 답변 항목에 연결하지 못했습니다.")
