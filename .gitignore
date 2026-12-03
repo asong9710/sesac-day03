@@ -22,3 +22,4 @@ collect/*.csv
 
 # Superpowers 플러그인이 화면 목업을 띄울 때 만드는 폴더
 .superpowers/
+/sesac_my_portfolio/
