@@ -22,15 +22,15 @@ Codex에 요청해 자기소개 웹 페이지를 만들고, 공개된 매장 정
 오늘 배운 핵심 개념 두 가지(MCP와 스킬)에 관한 질문에 내 말로 답합니다. 제출 절차와 마감은 문서 "3일차 과제형 실습"의 08절을 따릅니다.
 
 1. MCP는 Codex에게 무엇을 할 수 있게 해 주고, 오늘 실습에서 MCP로 한 일은?
-   - 답:
+   - 답: 도구를 사용할 수 있게 해준다. brainstorming과 웹에 접근해서 상호작용하는 일을 했다.
 2. 스킬은 무엇인가요?
-   - 답:
+   - 답: 도구로 AI가 좀 더 정확하게 일을 수행할 수 있게 해주는 것.
 
 ## 제출 전 확인
 
 마친 항목은 `[ ]` 안에 알파벳 `v`를 적어 `[v]`로 바꿉니다.
 
-- [ ] `todo/requirements.md`와 화면 시안대로 `todo/app.py`를 만들었습니다
-- [ ] 앱을 다시 켜도 할 일이 남는 것을 확인했습니다
-- [ ] 데이터 수집(과제 2): `collect/requirements-aitimes.md`를 직접 썼고, `collect/aitimes.py`로 `collect/news_aitimes.csv`에 목록 10쪽을 모았으며, 같은 링크와 기사 본문이 없는 것을 확인했습니다
-- [ ] MCP와 스킬 두 질문의 답을 적었습니다
+- [v] `todo/requirements.md`와 화면 시안대로 `todo/app.py`를 만들었습니다
+- [v] 앱을 다시 켜도 할 일이 남는 것을 확인했습니다
+- [v] 데이터 수집(과제 2): `collect/requirements-aitimes.md`를 직접 썼고, `collect/aitimes.py`로 `collect/news_aitimes.csv`에 목록 10쪽을 모았으며, 같은 링크와 기사 본문이 없는 것을 확인했습니다
+- [v] MCP와 스킬 두 질문의 답을 적었습니다

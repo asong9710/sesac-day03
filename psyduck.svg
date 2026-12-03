@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" width="800" height="800">
+  <rect width="800" height="800" fill="#fffdf7"/>
+  <path d="M168 705 Q392 675 635 709" fill="none" stroke="#ded8cb" stroke-width="3" stroke-linecap="round"/>
+  <!-- soft colored-pencil body -->
+  <path d="M273 458 Q236 497 242 569 Q245 648 316 678 Q393 714 481 673 Q559 637 560 562 Q564 493 516 457 Q400 423 273 458Z" fill="#f6dc65" opacity=".56"/>
+  <path d="M292 478 Q258 520 267 580 M303 490 Q277 541 289 602 M514 489 Q545 532 530 594 M319 653 Q385 682 452 656" fill="none" stroke="#d3a927" stroke-width="4" opacity=".35" stroke-linecap="round"/>
+  <!-- arms -->
+  <path d="M276 506 Q230 489 205 450 Q188 423 167 433 Q146 443 159 468 Q180 509 236 536 M528 505 Q575 485 600 447 Q617 421 638 433 Q658 445 644 470 Q624 510 565 536" fill="#f4d65d" opacity=".6" stroke="#36342f" stroke-width="7" stroke-linejoin="round"/>
+  <!-- feet -->
+  <path d="M319 663 Q300 683 276 692 Q257 703 273 714 Q302 724 347 704 L379 684 M449 682 L474 704 Q515 722 544 710 Q558 701 538 690 L495 662" fill="#e9bd3b" stroke="#393731" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- head -->
+  <path d="M263 310 Q262 222 334 184 Q397 150 463 180 Q534 211 546 295 Q556 368 533 446 Q509 499 400 507 Q291 499 268 447 Q246 384 263 310Z" fill="#f6dc65" opacity=".68" stroke="#33322f" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M271 304 Q267 230 337 192 Q391 164 451 184 M277 424 Q300 481 394 491 M523 426 Q508 473 469 486" fill="none" stroke="#d3a927" stroke-width="5" opacity=".38" stroke-linecap="round"/>
+  <!-- three head feathers -->
+  <path d="M373 181 Q354 143 371 109 Q402 131 405 174 M402 175 Q404 132 438 111 Q454 150 431 183 M427 184 Q450 147 489 151 Q486 184 456 203" fill="#f2d34f" stroke="#34332f" stroke-width="7" stroke-linejoin="round"/>
+  <path d="M378 166 Q374 143 382 130 M416 166 Q420 143 433 131 M449 180 Q463 163 474 163" fill="none" stroke="#d3a927" stroke-width="3" stroke-linecap="round"/>
+  <!-- worried eyes and brows -->
+  <path d="M311 306 Q338 289 365 303 M433 303 Q459 288 487 307" fill="none" stroke="#36342f" stroke-width="7" stroke-linecap="round"/>
+  <ellipse cx="339" cy="334" rx="15" ry="22" fill="#fffdf7" stroke="#393731" stroke-width="5"/>
+  <ellipse cx="459" cy="334" rx="15" ry="22" fill="#fffdf7" stroke="#393731" stroke-width="5"/>
+  <ellipse cx="342" cy="339" rx="6" ry="11" fill="#282824"/>
+  <ellipse cx="456" cy="339" rx="6" ry="11" fill="#282824"/>
+  <path d="M326 322 Q337 315 349 322 M446 322 Q458 315 470 323" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+  <!-- broad bill -->
+  <path d="M328 375 Q400 350 472 376 Q478 382 470 394 Q438 430 400 433 Q357 429 329 397 Q319 385 328 375Z" fill="#d99335" stroke="#38342f" stroke-width="7" stroke-linejoin="round"/>
+  <path d="M337 381 Q399 365 462 382 M355 397 Q399 410 445 397" fill="none" stroke="#f5c26c" stroke-width="4" stroke-linecap="round" opacity=".8"/>
+  <!-- hands at temples -->
+  <path d="M267 411 Q244 397 231 409 Q223 418 234 429 Q221 439 234 449 Q231 463 245 466 Q259 468 274 449 M540 411 Q562 397 575 409 Q583 418 572 429 Q585 439 572 449 Q575 463 561 466 Q547 468 532 449" fill="#f6dc65" stroke="#393731" stroke-width="6" stroke-linejoin="round"/>
+  <!-- sketchy pencil accents -->
+  <path d="M286 232 Q321 196 358 194 M480 217 Q510 242 519 275 M250 368 Q246 403 257 430 M547 363 Q553 398 542 427" fill="none" stroke="#4e493e" stroke-width="2.5" opacity=".35" stroke-linecap="round"/>
+  <text x="400" y="762" text-anchor="middle" font-family="Georgia, serif" font-size="23" fill="#8b8579">오늘도 머리가 아파요…</text>
+</svg>
