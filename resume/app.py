@@ -1,0 +1,677 @@
+"""Local Streamlit app for reviewing and improving cover-letter answers."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+import streamlit as st
+
+from resume.config import load_upstage_api_key
+from resume.models import AnswerSnapshot, EditSuggestion, ItemKey
+from resume.storage import (
+    IN_PROGRESS_PATH,
+    append_snapshot,
+    complete_item,
+    load_completed_answers,
+    load_draft_history,
+    load_snapshots,
+    reopen_completed_item,
+    update_completed_answer,
+)
+from resume.upstage import (
+    UpstageAPIError,
+    extract_text,
+    suggest_completion,
+    suggest_edits,
+    suggest_final_review,
+)
+
+
+SUPPORTED_UPLOADS = ["txt", "pdf", "jpg", "jpeg", "png", "docx"]
+ITEM_LIMIT_RE = re.compile(r"\s*\((\d+)\s*자\s*이내\)\s*$")
+
+
+def _new_item(item_id: int, prompt: str = "", limit: str = "", answer: str = "") -> dict[str, Any]:
+    return {"id": item_id, "prompt": prompt, "limit": limit, "answer": answer}
+
+
+def _split_item_label(item_label: str) -> tuple[str, str]:
+    match = ITEM_LIMIT_RE.search(item_label)
+    if not match:
+        return item_label, ""
+    return item_label[: match.start()].rstrip(), match.group(1)
+
+
+def _item_label(prompt: str, limit: str) -> str:
+    prompt = prompt.strip()
+    limit = limit.strip()
+    if not limit:
+        return prompt
+    if not limit.isdigit() or int(limit) < 1:
+        raise ValueError("글자 수 제한은 1 이상의 숫자로 입력해 주세요.")
+    return f"{prompt} ({int(limit)}자 이내)"
+
+
+def _key_tuple(key: ItemKey) -> tuple[str, str, str]:
+    return (key.company, key.job, key.item)
+
+
+def reset_conversation_if_needed(
+    previous: tuple[str, str] | None, current: tuple[str, str]
+) -> None:
+    """Clear in-memory review context when the employer or role changes."""
+    if previous is not None and previous != current:
+        st.session_state["accepted_history"] = []
+        st.session_state["pending_suggestions"] = {}
+        st.session_state["pending_final_suggestions"] = []
+        st.session_state["completion_proposals"] = {}
+        st.session_state["final_review"] = None
+
+
+def _unique_applications(
+    drafts: list[AnswerSnapshot], completed: list[AnswerSnapshot]
+) -> list[tuple[str, str]]:
+    applications: list[tuple[str, str]] = []
+    for snapshot in [*drafts, *completed]:
+        pair = (snapshot.key.company, snapshot.key.job)
+        if pair not in applications:
+            applications.append(pair)
+    return applications
+
+
+def _load_application(
+    pair: tuple[str, str],
+    drafts: list[AnswerSnapshot],
+    completed: list[AnswerSnapshot],
+) -> list[dict[str, Any]]:
+    ordered_keys: list[ItemKey] = []
+    for snapshot in [*drafts, *completed]:
+        key = snapshot.key
+        if key.company == pair[0] and key.job == pair[1] and key not in ordered_keys:
+            ordered_keys.append(key)
+
+    items: list[dict[str, Any]] = []
+    for item_id, key in enumerate(ordered_keys, start=1):
+        final_matches = [snapshot for snapshot in completed if snapshot.key == key]
+        draft_matches = [snapshot for snapshot in drafts if snapshot.key == key]
+        latest = final_matches[-1] if final_matches else draft_matches[-1]
+        prompt, limit = _split_item_label(key.item)
+        items.append(_new_item(item_id, prompt, limit, latest.answer))
+    st.session_state["next_item_id"] = len(items) + 1
+    return items
+
+
+def _reset_item_widget_state() -> None:
+    for state_key in list(st.session_state.keys()):
+        if state_key.startswith("item_"):
+            del st.session_state[state_key]
+
+
+def _load_file_into_state(
+    label: str, state_key: str, widget_key: str, button_key: str
+) -> None:
+    uploaded = st.file_uploader(
+        f"{label} 파일",
+        type=SUPPORTED_UPLOADS,
+        key=widget_key,
+    )
+    if st.button(f"{label} 파일 읽기", key=button_key):
+        if uploaded is None:
+            st.warning("먼저 파일을 선택해 주세요.")
+        else:
+            try:
+                api_key = "" if uploaded.name.lower().endswith(".txt") else load_upstage_api_key()
+                st.session_state[state_key] = extract_text(
+                    uploaded.name, uploaded.getvalue(), api_key
+                )
+                st.success("파일 내용을 입력 칸에 불러왔습니다. 내용을 확인해 주세요.")
+            except (UpstageAPIError, RuntimeError) as error:
+                st.error(str(error))
+
+
+def _render_upload_and_text(
+    label: str,
+    state_key: str,
+    widget_key: str,
+    button_key: str,
+    *,
+    height: int,
+) -> str:
+    _load_file_into_state(label, state_key, widget_key, button_key)
+    return st.text_area(label, key=state_key, height=height)
+
+
+def _snapshot_for_item(
+    company: str, job: str, item: dict[str, Any]
+) -> AnswerSnapshot | None:
+    prompt = st.session_state.get(f"item_{item['id']}_prompt", item["prompt"])
+    limit = st.session_state.get(f"item_{item['id']}_limit", item["limit"])
+    answer = st.session_state.get(f"item_{item['id']}_answer", item["answer"])
+    if not prompt.strip():
+        return None
+    return AnswerSnapshot(
+        key=ItemKey(company=company, job=job, item=_item_label(prompt, limit)),
+        answer=answer,
+    )
+
+
+def _save_drafts(
+    company: str, job: str, items: list[dict[str, Any]]
+) -> tuple[int, str | None]:
+    if not company.strip() or not job.strip():
+        return 0, "기업 정보와 직무 정보를 먼저 입력해 주세요."
+    try:
+        drafts = load_snapshots(IN_PROGRESS_PATH)
+        completed_keys = {snapshot.key for snapshot in load_completed_answers()}
+        saved = 0
+        for item in items:
+            snapshot = _snapshot_for_item(company.strip(), job.strip(), item)
+            if snapshot is None or snapshot.key in completed_keys:
+                continue
+            same_key = [draft for draft in drafts if draft.key == snapshot.key]
+            if same_key and same_key[-1].answer == snapshot.answer:
+                continue
+            append_snapshot(IN_PROGRESS_PATH, snapshot)
+            drafts.append(snapshot)
+            saved += 1
+        return saved, None
+    except (OSError, ValueError) as error:
+        return 0, str(error)
+
+
+def _all_app_items(company: str, job: str, items: list[dict[str, Any]]) -> list[AnswerSnapshot]:
+    snapshots = []
+    for item in items:
+        snapshot = _snapshot_for_item(company.strip(), job.strip(), item)
+        if snapshot is not None:
+            snapshots.append(snapshot)
+    return snapshots
+
+
+def _answer_widget_key(item_id: int) -> str:
+    return f"item_{item_id}_answer"
+
+
+def _limit_for_item_label(item_label: str) -> int | None:
+    match = ITEM_LIMIT_RE.search(item_label)
+    return int(match.group(1)) if match else None
+
+
+def _apply_suggestion(answer: str, suggestion: EditSuggestion) -> str:
+    """Replace exactly one matching paragraph and retain surrounding spacing."""
+    parts = re.split(r"(\n\s*\n)", answer)
+    paragraph_part_indexes = [
+        index for index, part in enumerate(parts) if part.strip()
+    ]
+    if suggestion.paragraph_index >= len(paragraph_part_indexes):
+        raise ValueError("답변 문단이 바뀌어 이 제안을 적용할 수 없습니다.")
+    part_index = paragraph_part_indexes[suggestion.paragraph_index]
+    current_paragraph = parts[part_index]
+    if current_paragraph.strip() != suggestion.original.strip():
+        raise ValueError("답변 문단이 바뀌어 이 제안을 적용할 수 없습니다.")
+    leading = current_paragraph[: len(current_paragraph) - len(current_paragraph.lstrip())]
+    trailing = current_paragraph[len(current_paragraph.rstrip()) :]
+    parts[part_index] = f"{leading}{suggestion.revised.strip()}{trailing}"
+    return "".join(parts)
+
+
+def _remove_pending_suggestion(
+    key: ItemKey, suggestion: EditSuggestion, *, is_final: bool
+) -> None:
+    if is_final:
+        current = st.session_state.get("pending_final_suggestions", [])
+        st.session_state["pending_final_suggestions"] = [
+            value for value in current if value != suggestion
+        ]
+    else:
+        pending = st.session_state.get("pending_suggestions", {})
+        key_id = _key_tuple(key)
+        pending[key_id] = [value for value in pending.get(key_id, []) if value != suggestion]
+        if not pending[key_id]:
+            pending.pop(key_id)
+        st.session_state["pending_suggestions"] = pending
+
+
+def _reject_suggestion_callback(
+    key: ItemKey, suggestion: EditSuggestion, is_final: bool
+) -> None:
+    _remove_pending_suggestion(key, suggestion, is_final=is_final)
+    st.session_state["last_action_message"] = "수정 제안을 거절했습니다. 답변과 저장 이력은 그대로입니다."
+
+
+def _apply_suggestion_callback(
+    suggestion: EditSuggestion, item_id: int, is_final: bool
+) -> None:
+    answer_key = _answer_widget_key(item_id)
+    current_answer = st.session_state.get(answer_key, "")
+    current_key = st.session_state.get("item_keys_by_id", {}).get(item_id)
+    if current_key != suggestion.key:
+        st.session_state["last_action_error"] = "항목 정보가 바뀌어 제안을 적용할 수 없습니다. 다시 첨삭해 주세요."
+        return
+    try:
+        revised_answer = _apply_suggestion(current_answer, suggestion)
+        if revised_answer == current_answer:
+            raise ValueError("답변에 적용할 변경이 없습니다.")
+        snapshot = AnswerSnapshot(key=suggestion.key, answer=revised_answer)
+        limit = _limit_for_item_label(suggestion.key.item)
+        exceeds_limit = limit is not None and len(revised_answer) > limit
+        if is_final and exceeds_limit:
+            reopen_completed_item(suggestion.key, revised_answer)
+            st.session_state["final_review"] = None
+            st.session_state["pending_final_suggestions"] = []
+            st.session_state["last_action_message"] = (
+                "수정안을 반영했습니다. 글자 수 제한을 넘겨 작성 중으로 다시 이동했습니다."
+            )
+        elif is_final:
+            update_completed_answer(suggestion.key, revised_answer)
+            st.session_state["last_action_message"] = "최종 답변에 수정안을 반영했습니다."
+        else:
+            append_snapshot(IN_PROGRESS_PATH, snapshot)
+            st.session_state["last_action_message"] = "수정안을 반영하고 답변 이력을 저장했습니다."
+        st.session_state[answer_key] = revised_answer
+        accepted = st.session_state.get("accepted_history", [])
+        accepted.append(snapshot)
+        st.session_state["accepted_history"] = accepted
+        _remove_pending_suggestion(suggestion.key, suggestion, is_final=is_final)
+    except (OSError, ValueError, KeyError) as error:
+        st.session_state["last_action_error"] = str(error)
+
+
+def _complete_item_callback(key: ItemKey, item_id: int) -> None:
+    answer = st.session_state.get(_answer_widget_key(item_id), "")
+    if not answer.strip():
+        st.session_state["last_action_error"] = "답변을 입력한 뒤 완성 처리해 주세요."
+        return
+    limit = _limit_for_item_label(key.item)
+    if limit is not None and len(answer) > limit:
+        st.session_state["last_action_error"] = "글자 수 제한을 넘은 답변은 완성할 수 없습니다."
+        return
+    try:
+        history = load_draft_history(key)
+        if not history or history[-1].answer != answer:
+            append_snapshot(
+                IN_PROGRESS_PATH,
+                AnswerSnapshot(key=key, answer=answer),
+            )
+        complete_item(key)
+        st.session_state.get("completion_proposals", {}).pop(_key_tuple(key), None)
+        pending = st.session_state.get("pending_suggestions", {})
+        pending.pop(_key_tuple(key), None)
+        st.session_state["pending_suggestions"] = pending
+        st.session_state["last_action_message"] = "항목을 완성 CSV에 저장했습니다."
+    except (OSError, ValueError, KeyError) as error:
+        st.session_state["last_action_error"] = str(error)
+
+
+def _render_item(
+    item: dict[str, Any],
+    company: str,
+    job: str,
+    completed_keys: set[ItemKey],
+) -> None:
+    item_id = item["id"]
+    prompt_key = f"item_{item_id}_prompt"
+    limit_key = f"item_{item_id}_limit"
+    answer_key = _answer_widget_key(item_id)
+    st.session_state.setdefault(prompt_key, item["prompt"])
+    st.session_state.setdefault(limit_key, item["limit"])
+    st.session_state.setdefault(answer_key, item["answer"])
+    prompt = st.session_state[prompt_key]
+    limit_text = st.session_state[limit_key]
+
+    try:
+        key = ItemKey(
+            company=company.strip(),
+            job=job.strip(),
+            item=_item_label(prompt, limit_text),
+        )
+        is_complete = key in completed_keys
+        limit_value = _limit_for_item_label(key.item)
+    except ValueError:
+        key = None
+        is_complete = False
+        limit_value = None
+
+    heading = prompt.strip() or f"자기소개서 항목 {item_id}"
+    with st.expander(heading, expanded=True):
+        if not is_complete:
+            _load_file_into_state(
+                f"항목 {item_id} 문구",
+                prompt_key,
+                f"item_{item_id}_prompt_upload",
+                f"item_{item_id}_prompt_load",
+            )
+        st.text_input("자기소개서 항목", key=prompt_key, disabled=is_complete)
+        st.text_input("글자 수 제한", key=limit_key, disabled=is_complete)
+        if not is_complete:
+            _load_file_into_state(
+                f"항목 {item_id} 답변",
+                answer_key,
+                f"item_{item_id}_answer_upload",
+                f"item_{item_id}_answer_load",
+            )
+        answer = st.text_area(
+            "내 답변",
+            key=answer_key,
+            height=180,
+            disabled=is_complete,
+        )
+
+        if limit_text.strip() and not limit_text.strip().isdigit():
+            st.error("글자 수 제한은 숫자로 입력해 주세요.")
+        elif limit_value is not None:
+            st.caption(f"글자 수 {len(answer)} / {limit_value}자 (공백 포함)")
+            if len(answer) > limit_value:
+                st.warning(f"글자 수 제한을 {len(answer) - limit_value}자 초과했습니다.")
+        else:
+            st.caption(f"글자 수 {len(answer)}자 (공백 포함)")
+
+        if is_complete:
+            st.success("완성")
+        elif answer.strip():
+            st.info("작성 중")
+        else:
+            st.caption("미작성")
+
+        if key is None:
+            st.warning("항목과 글자 수 제한을 확인해 주세요.")
+            return
+
+        st.session_state.setdefault("item_keys_by_id", {})[item_id] = key
+        if not is_complete:
+            st.checkbox(
+                "첨삭받을 항목 선택",
+                key=f"item_{item_id}_selected",
+                disabled=not answer.strip(),
+            )
+            limit_exceeded = limit_value is not None and len(answer) > limit_value
+            button_columns = st.columns(2)
+            button_columns[0].button(
+                "완성으로 표시",
+                key=f"complete_{item_id}",
+                disabled=not answer.strip() or limit_exceeded,
+                on_click=_complete_item_callback,
+                args=(key, item_id),
+                use_container_width=True,
+            )
+            if button_columns[1].button(
+                "AI 완성 제안",
+                key=f"suggest_completion_{item_id}",
+                disabled=not answer.strip(),
+                use_container_width=True,
+            ):
+                try:
+                    api_key = load_upstage_api_key()
+                    ready, reason = suggest_completion(
+                        key.company, key.job, key.item, answer, api_key
+                    )
+                    proposals = st.session_state.setdefault("completion_proposals", {})
+                    proposals[_key_tuple(key)] = {"ready": ready, "reason": reason}
+                except (UpstageAPIError, RuntimeError) as error:
+                    st.error(str(error))
+
+            proposal = st.session_state.get("completion_proposals", {}).get(_key_tuple(key))
+            if proposal:
+                if proposal["ready"]:
+                    st.info(f"AI 완성 제안: {proposal['reason']}")
+                    st.button(
+                        "제안에 동의하고 완성",
+                        key=f"accept_completion_{item_id}",
+                        disabled=limit_exceeded,
+                        on_click=_complete_item_callback,
+                        args=(key, item_id),
+                    )
+                else:
+                    st.caption(f"AI 의견: 아직 다듬을 부분이 있습니다. {proposal['reason']}")
+
+
+def _render_pending_suggestions(
+    item_ids_by_key: dict[tuple[str, str, str], int]
+) -> None:
+    pending = st.session_state.get("pending_suggestions", {})
+    if not pending:
+        return
+    st.subheader("문단별 첨삭 제안")
+    for key_id, suggestions in pending.items():
+        st.markdown(f"**{key_id[2]}**")
+        for index, suggestion in enumerate(list(suggestions)):
+            st.markdown(f"**문단 {suggestion.paragraph_index + 1} — 원문**\n\n{suggestion.original}")
+            st.markdown(f"**수정 제안**\n\n{suggestion.revised}")
+            st.caption(f"이유: {suggestion.reason}")
+            columns = st.columns(2)
+            item_id = item_ids_by_key.get(key_id)
+            if item_id is None:
+                st.warning("항목이 바뀌어 이 제안은 적용할 수 없습니다.")
+                continue
+            columns[0].button(
+                "반영",
+                key=f"accept_edit_{item_id}_{index}",
+                on_click=_apply_suggestion_callback,
+                args=(suggestion, item_id, False),
+                use_container_width=True,
+            )
+            columns[1].button(
+                "거절",
+                key=f"reject_edit_{item_id}_{index}",
+                on_click=_reject_suggestion_callback,
+                args=(suggestion.key, suggestion, False),
+                use_container_width=True,
+            )
+
+
+def _render_final_review(
+    item_ids_by_key: dict[tuple[str, str, str], int]
+) -> None:
+    review = st.session_state.get("final_review")
+    if review is None:
+        return
+    st.subheader("최종 코멘트")
+    st.write(review.comment)
+    suggestions = st.session_state.get("pending_final_suggestions", [])
+    if not suggestions:
+        st.caption("선택할 최종 수정 제안이 없습니다.")
+        return
+    st.subheader("전체 흐름을 고려한 최종 수정 제안")
+    for index, suggestion in enumerate(list(suggestions)):
+        item_id = item_ids_by_key.get(_key_tuple(suggestion.key))
+        st.markdown(f"**{suggestion.key.item} · 문단 {suggestion.paragraph_index + 1}**")
+        st.markdown(f"**원문**\n\n{suggestion.original}")
+        st.markdown(f"**수정 제안**\n\n{suggestion.revised}")
+        st.caption(f"이유: {suggestion.reason}")
+        if item_id is None:
+            st.warning("항목이 바뀌어 이 제안은 적용할 수 없습니다.")
+            continue
+        columns = st.columns(2)
+        columns[0].button(
+            "최종안 반영",
+            key=f"accept_final_{index}",
+            on_click=_apply_suggestion_callback,
+            args=(suggestion, item_id, True),
+            use_container_width=True,
+        )
+        columns[1].button(
+            "거절",
+            key=f"reject_final_{index}",
+            on_click=_reject_suggestion_callback,
+            args=(suggestion.key, suggestion, True),
+            use_container_width=True,
+        )
+
+
+def render_app() -> None:
+    st.set_page_config(page_title="자기소개서 첨삭", page_icon="✍️", layout="wide")
+    st.title("자기소개서 첨삭")
+    st.caption("직무에 맞춰 문단별 첨삭안을 검토하고, 원하는 수정만 반영하세요.")
+
+    try:
+        drafts = load_snapshots(IN_PROGRESS_PATH)
+        completed = load_completed_answers()
+    except (OSError, ValueError) as error:
+        st.error(f"지원 이력 CSV를 읽지 못했습니다: {error}")
+        st.stop()
+
+    applications = _unique_applications(drafts, completed)
+    selection = st.selectbox(
+        "작성 중 또는 완성된 지원 건 불러오기",
+        options=[None, *applications],
+        format_func=lambda pair: "새 지원 건" if pair is None else f"{pair[0]} · {pair[1]}",
+        key="application_selector",
+    )
+
+    st.session_state.setdefault("loaded_pair", None)
+    if selection != st.session_state["loaded_pair"]:
+        _reset_item_widget_state()
+        st.session_state["loaded_pair"] = selection
+        st.session_state["company_input"] = selection[0] if selection else ""
+        st.session_state["job_input"] = selection[1] if selection else ""
+        st.session_state["items"] = _load_application(selection, drafts, completed) if selection else []
+        st.session_state["next_item_id"] = len(st.session_state["items"]) + 1
+        st.session_state["accepted_history"] = []
+        st.session_state["conversation_key"] = selection
+        st.session_state["pending_suggestions"] = {}
+        st.session_state["pending_final_suggestions"] = []
+        st.session_state["completion_proposals"] = {}
+        st.session_state["final_review"] = None
+
+    st.session_state.setdefault("company_input", "")
+    st.session_state.setdefault("job_input", "")
+    st.session_state.setdefault("items", [])
+    st.session_state.setdefault("next_item_id", 1)
+    st.session_state.setdefault("accepted_history", [])
+    st.session_state.setdefault("pending_suggestions", {})
+    st.session_state.setdefault("pending_final_suggestions", [])
+    st.session_state.setdefault("completion_proposals", {})
+    st.session_state.setdefault("conversation_key", None)
+    st.session_state.setdefault("final_review", None)
+    st.session_state.setdefault("item_keys_by_id", {})
+
+    company = _render_upload_and_text(
+        "기업 정보",
+        "company_input",
+        "company_file_upload",
+        "company_file_load",
+        height=110,
+    )
+    job = _render_upload_and_text(
+        "직무 정보 및 채용 공고",
+        "job_input",
+        "job_file_upload",
+        "job_file_load",
+        height=180,
+    )
+
+    current_conversation_key = (company.strip(), job.strip())
+    if current_conversation_key != st.session_state["conversation_key"]:
+        reset_conversation_if_needed(
+            st.session_state["conversation_key"], current_conversation_key
+        )
+        st.session_state["conversation_key"] = current_conversation_key
+
+    st.subheader("자기소개서 항목")
+    if not st.session_state["items"]:
+        st.session_state["items"].append(_new_item(st.session_state["next_item_id"]))
+        st.session_state["next_item_id"] += 1
+
+    completed_keys = {snapshot.key for snapshot in completed}
+    st.session_state["item_keys_by_id"] = {}
+    item_ids_by_key: dict[tuple[str, str, str], int] = {}
+    for item in list(st.session_state["items"]):
+        _render_item(item, company, job, completed_keys)
+        key = st.session_state["item_keys_by_id"].get(item["id"])
+        if key is not None:
+            item_ids_by_key[_key_tuple(key)] = item["id"]
+
+    action_columns = st.columns([1, 1, 2])
+    if action_columns[0].button("항목 추가", use_container_width=True):
+        st.session_state["items"].append(_new_item(st.session_state["next_item_id"]))
+        st.session_state["next_item_id"] += 1
+        st.rerun()
+
+    if action_columns[1].button("작성 중으로 저장", type="primary", use_container_width=True):
+        saved, error = _save_drafts(company, job, st.session_state["items"])
+        if error:
+            st.error(error)
+        else:
+            st.success(f"{saved}개 항목의 답변 이력을 저장했습니다.")
+            st.rerun()
+
+    if action_columns[2].button("선택 항목 첨삭하기", use_container_width=True):
+        if not company.strip() or not job.strip():
+            st.error("기업 정보와 직무 정보를 먼저 입력해 주세요.")
+        else:
+            selected_items = []
+            for item in st.session_state["items"]:
+                if not st.session_state.get(f"item_{item['id']}_selected", False):
+                    continue
+                snapshot = _snapshot_for_item(company, job, item)
+                if snapshot is not None and snapshot.answer.strip() and snapshot.key not in completed_keys:
+                    selected_items.append(snapshot)
+            if not selected_items:
+                st.warning("답변이 있는 첨삭 항목을 선택해 주세요.")
+            else:
+                try:
+                    for snapshot in selected_items:
+                        history = load_draft_history(snapshot.key)
+                        if not history or history[-1].answer != snapshot.answer:
+                            append_snapshot(IN_PROGRESS_PATH, snapshot)
+                    api_key = load_upstage_api_key()
+                    pending = st.session_state["pending_suggestions"]
+                    with st.spinner("선택한 항목을 첨삭하고 있습니다..."):
+                        for snapshot in selected_items:
+                            history = load_draft_history(snapshot.key)
+                            suggestions = suggest_edits(
+                                snapshot.key.company,
+                                snapshot.key.job,
+                                snapshot.key.item,
+                                snapshot.answer,
+                                history,
+                                api_key,
+                            )
+                            pending[_key_tuple(snapshot.key)] = suggestions
+                    st.session_state["pending_suggestions"] = pending
+                    saved_history: list[AnswerSnapshot] = []
+                    for item in st.session_state["items"]:
+                        item_snapshot = _snapshot_for_item(company, job, item)
+                        if item_snapshot is not None:
+                            saved_history.extend(load_draft_history(item_snapshot.key))
+                    st.session_state["accepted_history"] = saved_history
+                    st.success("첨삭 제안을 준비했습니다.")
+                except (UpstageAPIError, RuntimeError, OSError, ValueError) as error:
+                    st.error(str(error))
+
+    if st.session_state.get("last_action_error"):
+        st.error(st.session_state.pop("last_action_error"))
+    if st.session_state.get("last_action_message"):
+        st.success(st.session_state.pop("last_action_message"))
+
+    _render_pending_suggestions(item_ids_by_key)
+
+    current_snapshots = _all_app_items(company, job, st.session_state["items"])
+    current_keys = {snapshot.key for snapshot in current_snapshots}
+    completed_now = {snapshot.key for snapshot in load_completed_answers()}
+    all_complete = bool(current_keys) and current_keys.issubset(completed_now)
+    if all_complete:
+        st.success("이 지원 건의 모든 자기소개서 항목이 완성되었습니다.")
+        if st.button("최종 첨삭 받기", type="primary"):
+            try:
+                api_key = load_upstage_api_key()
+                with st.spinner("전체 답변의 흐름과 구조를 살펴보고 있습니다..."):
+                    review = suggest_final_review(
+                        company.strip(),
+                        job.strip(),
+                        load_completed_answers(),
+                        api_key,
+                    )
+                st.session_state["final_review"] = review
+                st.session_state["pending_final_suggestions"] = list(review.suggestions)
+            except (UpstageAPIError, RuntimeError) as error:
+                st.error(str(error))
+    else:
+        st.session_state["final_review"] = None
+        st.session_state["pending_final_suggestions"] = []
+    _render_final_review(item_ids_by_key)
+
+
+if __name__ == "__main__":
+    render_app()

@@ -51,7 +51,7 @@
 **Interfaces:**
 - `ItemKey(company: str, job: str, item: str)`: CSV의 답변 한 항목을 식별한다.
 - `AnswerSnapshot(key: ItemKey, answer: str)`: CSV 한 행의 네 필드를 나타낸다.
-- `EditSuggestion(paragraph_index: int, original: str, revised: str, reason: str)`: 한 문단의 제안.
+- `EditSuggestion(key: ItemKey, paragraph_index: int, original: str, revised: str, reason: str)`: 어느 항목의 어느 문단인지 식별하는 제안.
 - `FinalReview(comment: str, suggestions: list[EditSuggestion])`: 전체 첨삭 의견과 항목별 적용 제안.
 - `load_upstage_api_key() -> str`: `resume/config.py` 위치에서 저장소 루트를 계산해 `../sesac-day02/.env`의 `UPSTAGE_API_KEY`만 읽고, 누락 시 값이 포함되지 않은 오류를 반환한다.
 
@@ -72,6 +72,7 @@
 - `load_draft_history(key: ItemKey) -> list[AnswerSnapshot]`: 같은 키의 작성 중 스냅샷을 순서대로 반환한다.
 - `complete_item(key: ItemKey) -> AnswerSnapshot`: 같은 키의 작성 중 이력 중 최신 답변만 완성 CSV에 기록하고 작성 중 행은 제거한다.
 - `update_completed_answer(key: ItemKey, answer: str) -> None`: 완성 CSV의 해당 항목 최종 답변을 갱신한다.
+- `reopen_completed_item(key: ItemKey, answer: str) -> AnswerSnapshot`: 최종 편집으로 글자 수가 초과하면 기존 완성 답변과 수정본을 작성 중 이력으로 옮기고 완성 행을 제거한다.
 
 - [ ] Python `csv` 모듈로 네 열(`기업`, `직무`, `항목`, `답변`)을 보존해 읽고 쓴다.
 - [ ] 직접 입력/반영 저장은 `append_snapshot`으로만 작성 중 이력에 추가한다.
@@ -87,6 +88,7 @@
 **Interfaces:**
 - `extract_text(filename: str, content: bytes, api_key: str) -> str`: `.txt`는 UTF-8 계열로 로컬에서 읽고, PDF/이미지/DOCX는 Upstage Document Parse 결과의 텍스트를 반환한다.
 - `suggest_edits(company: str, job: str, item: str, answer: str, accepted_history: list[AnswerSnapshot], api_key: str) -> list[EditSuggestion]`: 현재 답변을 문단별로 검토하고 구조화된 제안 목록을 반환한다.
+- `suggest_completion(company: str, job: str, item: str, answer: str, api_key: str) -> tuple[bool, str]`: AI의 완성 제안 여부와 이유를 반환한다. 완성 처리 자체는 하지 않는다.
 - `suggest_final_review(company: str, job: str, snapshots: list[AnswerSnapshot], api_key: str) -> FinalReview`: 완성 항목들을 종합한 코멘트와 선택적 수정 제안을 반환한다.
 
 - [ ] 업로드된 파일 바이트를 임시 파일로 영구 저장하지 않고 Document Parse 요청에 전달한다.
@@ -117,13 +119,14 @@
 
 **Interfaces:**
 - `apply_suggestion(answer: str, suggestion: EditSuggestion) -> str`: 현재 답변의 지정 문단만 수정본으로 교체한다.
-- `reset_conversation_if_needed(previous: ItemKey | None, current: ItemKey) -> None`: 기업 또는 직무가 바뀌면 해당 앱 세션의 accepted history와 대화 상태를 비운다.
+- `reset_conversation_if_needed(previous: tuple[str, str] | None, current: tuple[str, str]) -> None`: 기업 또는 직무가 바뀌면 해당 앱 세션의 accepted history와 대화 상태를 비운다.
 
 - [ ] 사용자가 선택한 답변만 `첨삭하기` 요청에 포함한다.
 - [ ] 각 제안에 원문, 수정본, 직무와 연결한 이유, `반영`/`거절` 버튼을 표시한다.
 - [ ] 반영 시 문단만 교체하고 새 전체 답변 행을 추가한다. 거절은 답변/CSV/후속 문맥을 변경하지 않는다.
 - [ ] 답변 길이를 공백 포함으로 표시하고 제한 초과를 경고한다. 초과 답변은 편집할 수 있지만 완성 이동은 거부한다.
 - [ ] 사용자 직접 완성 또는 AI 완성 제안에 대한 사용자 동의 후에만 최신 답변을 완성 CSV에 옮긴다.
+- [ ] AI 완성 판단은 별도 API 요청으로 제안만 받고, 승인 버튼을 누르기 전에는 상태와 CSV를 바꾸지 않는다.
 - [ ] 지원 건의 모든 항목이 완성되면 전체 코멘트와 전체 흐름/구조 제안을 표시하고, 반영한 변경만 완성 CSV 최종 답변에 갱신한다.
 - [ ] 앱 재실행 시 CSV 스냅샷으로 새 문맥을 만들고, 저장된 채팅 전문은 복원하지 않는다.
 
